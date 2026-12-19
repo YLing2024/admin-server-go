@@ -167,6 +167,70 @@ func TestUnlockFailureIsOpaque(t *testing.T) {
 	}
 }
 
+// TestUnlockSelfHealsWhenCLINotLoggedIn 校验登录态丢失时，解锁会先用同一份主密码
+// 跑一次 bw login（email 来自配置），拿到令牌并写入会话文件。
+func TestUnlockSelfHealsWhenCLINotLoggedIn(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+read -r pw
+case "$1" in
+  unlock) printf 'You are not logged in.\n'; exit 1 ;;
+  login)
+    if [ "$pw" = "$FAKE_BW_PASSWORD" ]; then printf '%s\n' "$FAKE_BW_TOKEN"; exit 0; fi
+    printf 'Username or password is incorrect. Try again\n'; exit 1 ;;
+esac
+exit 1
+`
+	path := filepath.Join(dir, "bw")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("写假 bw: %v", err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	old := cliEchoGrace
+	cliEchoGrace = 20 * time.Millisecond
+	t.Cleanup(func() { cliEchoGrace = old })
+
+	now := time.Unix(1_700_000_000, 0)
+	token := testToken(now.Unix() + 3600)
+	t.Setenv("FAKE_BW_PASSWORD", "s3cret")
+	t.Setenv("FAKE_BW_TOKEN", token)
+
+	cfg := testConfig(t, "http://example.invalid")
+	svc := New(Options{Cfg: cfg, Now: func() time.Time { return now }})
+	rec := httptest.NewRecorder()
+	svc.Unlock(rec, unlockRequest(t, "s3cret", "198.51.100.11"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	raw, err := os.ReadFile(cfg.BitwardenSessionFile)
+	if err != nil {
+		t.Fatalf("会话文件不存在: %v", err)
+	}
+	if string(raw) != token {
+		t.Fatalf("会话文件内容 = %q, want token", string(raw))
+	}
+}
+
+// TestUnlockSelfHealLoginFailureStaysOpaque 校验自愈登录密码错误时仍是统一的 401，
+// 不会把 CLI 的登录报错原文透出去。
+func TestUnlockSelfHealLoginFailureStaysOpaque(t *testing.T) {
+	fakeBW(t)
+	t.Setenv("FAKE_BW_PASSWORD", "correct-one")
+	t.Setenv("FAKE_BW_TOKEN", "irrelevant-token-value-that-is-long-enough-to-parse-1234567890")
+
+	cfg := testConfig(t, "http://example.invalid")
+	svc := New(Options{Cfg: cfg})
+	rec := httptest.NewRecorder()
+	svc.Unlock(rec, unlockRequest(t, "wrong-password-value", "198.51.100.12"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "密码错误") {
+		t.Fatalf("响应 = %s", rec.Body.String())
+	}
+}
+
 // TestUnlockRateLimit 校验同 IP 窗口内第 6 次返回 429（前 5 次失败不提前限流）。
 func TestUnlockRateLimit(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)

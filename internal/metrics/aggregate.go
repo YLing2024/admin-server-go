@@ -53,31 +53,24 @@ type aggRow struct {
 	values      map[string]*float64
 }
 
-// computeAggRows 用窗口函数直接从 raw metrics 计算分位分桶。
-// 桶内各指标独立排序，取「最近秩」第 ceil(pct/100 * N) 个样本；pct=100 即桶内最大值。
-// 取数绝不把 raw 全量拉进进程内存。
-func (s *Service) computeAggRows(stepSec int64, pct int, sinceSec, untilSec int64) ([]aggRow, error) {
+// computeAggRows 直接从 raw metrics 按桶计算算术平均（AVG），与 KPI 同口径。
+// 各指标独立 AVG（NULL 不参与平均，整桶全 NULL 时结果为 NULL），再按 MetricRound 四舍五入；
+// sample_count 为该桶 raw 行数。只支持 AggModeAvg，分位口径已废弃。
+// 取数在 MySQL 内聚合，绝不把 raw 全量拉进进程内存。
+func (s *Service) computeAggRows(stepSec int64, agg string, sinceSec, untilSec int64) ([]aggRow, error) {
 	if s.db == nil {
 		return nil, nil
 	}
-	cols := strings.Join(store.MetricKeys, ", ")
-	// 最近秩：index = ceil(pct/100 * N)。MySQL 的 `/` 是真除法（返回 DECIMAL），
-	// 这里必须用整数除法 DIV，否则 r_xxx = 3.9900 永不等于 ROW_NUMBER，分位值全为 NULL。
-	rank := fmt.Sprintf("(%d * cnt + 99) DIV 100", pct)
-	rowNums := make([]string, len(store.MetricKeys))
-	p99 := make([]string, len(store.MetricKeys))
-	for i, k := range store.MetricKeys {
-		rowNums[i] = "ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY " + k + ") AS r_" + k
-		p99[i] = fmt.Sprintf("ROUND(MAX(CASE WHEN r_%s = %s THEN %s END), %d) AS %s",
-			k, rank, k, store.MetricRound[k], k)
+	if agg != store.AggModeAvg {
+		return nil, fmt.Errorf("不支持的聚合口径: %q", agg)
 	}
-	sqlText := "WITH base AS (" +
-		"SELECT " + s.db.Dialect().CastInt("ts / ?") + " * ? AS bucket, " + cols + " " +
-		"FROM metrics WHERE ts >= ? AND ts < ?" +
-		"), ranked AS (" +
-		"SELECT bucket, COUNT(*) OVER (PARTITION BY bucket) AS cnt, " + strings.Join(rowNums, ", ") + ", " + cols + " " +
-		"FROM base" +
-		") SELECT bucket, MAX(cnt) AS sample_count, " + strings.Join(p99, ", ") + " FROM ranked GROUP BY bucket ORDER BY bucket"
+	avgs := make([]string, len(store.MetricKeys))
+	for i, k := range store.MetricKeys {
+		avgs[i] = fmt.Sprintf("ROUND(AVG(%s), %d) AS %s", k, store.MetricRound[k], k)
+	}
+	sqlText := "SELECT " + s.db.Dialect().CastInt("ts / ?") + " * ? AS bucket, COUNT(*) AS sample_count, " +
+		strings.Join(avgs, ", ") +
+		" FROM metrics WHERE ts >= ? AND ts < ? GROUP BY bucket ORDER BY bucket"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -136,7 +129,7 @@ func (s *Service) materializeRange(key string, sinceSec, untilSec int64) (int, e
 	if !ok || untilSec <= sinceSec || s.db == nil {
 		return 0, nil
 	}
-	rows, err := s.computeAggRows(def.StepSec, def.Pct, sinceSec, untilSec)
+	rows, err := s.computeAggRows(def.StepSec, def.Agg, sinceSec, untilSec)
 	if err != nil {
 		return 0, err
 	}
@@ -343,7 +336,7 @@ func (s *Service) runBackfill(jobs []backfillJob) {
 }
 
 // startAggregationScheduler 启动聚合调度（仅在持有采样锁的实例上调用）：
-// 启动补齐缺失桶；每分钟补分钟桶、每小时补小时桶、每天补天桶（均直接读 raw 算分位）。
+// 启动补齐缺失桶；每分钟补分钟桶、每小时补小时桶、每天补天桶（均直接读 raw 算桶内均值）。
 // 每层失败只 warn，绝不影响采样与 SSE。
 func (s *Service) startAggregationScheduler() {
 	s.mu.Lock()
@@ -397,7 +390,7 @@ func (s *Service) scheduleLoop(stop <-chan struct{}, interval time.Duration, fn 
 	}
 }
 
-// queryMetricPoints 粒度查询：1m/1h/1d 读对应物化聚合表；5m 未物化，退回对 raw 现算 P95。
+// queryMetricPoints 粒度查询：1m/1h/1d 读对应物化聚合表；5m 未物化，退回对 raw 现算桶内均值。
 // 无数据返回空 points + 完整 meta，绝不抛错、绝不返回 null。
 func (s *Service) queryMetricPoints(rangeKey, stepKey string) ([]map[string]any, MetricMeta, error) {
 	stepSec, stepOK := MetricsStepSeconds[stepKey]
@@ -434,8 +427,8 @@ func (s *Service) queryMetricPoints(rangeKey, stepKey string) ([]map[string]any,
 			return nil, meta, err
 		}
 	} else if stepOK {
-		// 未物化的档位（如 5m）现算，口径取 P95。
-		r, err := s.computeAggRows(stepSec, 95, since, nowSec+1)
+		// 未物化的档位（如 5m）现算，口径与物化表一致取桶内均值（AVG）。
+		r, err := s.computeAggRows(stepSec, store.AggModeAvg, since, nowSec+1)
 		if err != nil {
 			return nil, meta, err
 		}

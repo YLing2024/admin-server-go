@@ -90,6 +90,11 @@ func cloneMetricRound(in map[string]int) map[string]int {
 	return out
 }
 
+// AggModeAvg 是趋势桶唯一支持的聚合口径：桶内算术平均（AVG）。
+// 2026-12-20 起趋势桶从分位口径（1m=Max、1h=P90、1d=P99、5m=P95）改为均值，
+// 与顶部 KPI 的瞬时 / 15s / 60s 均值同口径，避免趋势线系统性高于 KPI。
+const AggModeAvg = "avg"
+
 // AggDef 描述一个物化聚合档位。
 type AggDef struct {
 	// Key 是档位键（1m / 1h / 1d）。
@@ -98,15 +103,15 @@ type AggDef struct {
 	Table string
 	// StepSec 是桶宽（秒）。
 	StepSec int64
-	// Pct 是分位口径：100 表示桶内最大值（等价 Max），其余为最近秩分位 ceil(pct/100*N)。
-	Pct int
+	// Agg 是聚合口径，当前固定为 "avg"（桶内算术平均，AVG）；不得再使用分位口径。
+	Agg string
 }
 
 // AggTables 是全部物化档位；三者都直接从 raw metrics 计算，1h / 1d 严禁由 1m 递归聚合。
 var AggTables = []AggDef{
-	{Key: "1m", Table: "metrics_1m", StepSec: 60, Pct: 100},
-	{Key: "1h", Table: "metrics_1h", StepSec: 3600, Pct: 90},
-	{Key: "1d", Table: "metrics_1d", StepSec: 86400, Pct: 99},
+	{Key: "1m", Table: "metrics_1m", StepSec: 60, Agg: AggModeAvg},
+	{Key: "1h", Table: "metrics_1h", StepSec: 3600, Agg: AggModeAvg},
+	{Key: "1d", Table: "metrics_1d", StepSec: 86400, Agg: AggModeAvg},
 }
 
 // RawRetentionSeconds 是 raw 5s 点保留窗口（30 天）。

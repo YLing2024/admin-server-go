@@ -59,8 +59,16 @@
 | `ports[].protocol` / `ports[].state` | `tcp` / `udp`；`LISTEN`（TCP）/ `UNCONN`（UDP） |
 | `disks[].inode_*` | inode 文件数口径：`inode_total` / `inode_used`（个）、`inode_percent`（%，一位小数） |
 | `disk_percent` | 历史趋势里的根分区使用率（%，一位小数），与 `system/info` 的 `disks[]` 同口径 |
+| `memory.swapTotal` / `swapUsed` / `swapFree` | 字节：**普通 swap（非 zram，通常是 swapfile / 分区）**的容量 / 已用 / 剩余；`/proc/swaps` 中非 zram 条目合计，zram 不计入 |
+| `memory.swapPercent` / 历史 `swap_percent` | 普通 swap 使用率（%，一位小数）；无普通 swap 为 `0`（前端显示「未启用」） |
+| `memory.zramUsed` | 字节：zram 压缩数据实际占用的**物理内存**（`/sys/block/zramN/mm_stat` 的 `mem_used_total`）；无 zram 为 `0` |
+| `memory.usedWithoutZram` | 字节：`max(0, memory.used − zramUsed)`，即物理内存已用中剔除 zram 后的普通内存 |
+| `memory.zram` | 对象或 `null`（无 zram）：`total` 逻辑容量（disksize）、`used` 物理内存占用（同 `zramUsed`）、`origSize` 压缩前数据量、`comprSize` 压缩后数据量、`algorithm` 当前算法、`swapTotal` / `swapUsed` 为 `/proc/swaps` 中 zram 条目的逻辑容量 / 已用（均字节） |
+| `swap`（`system/info`） | 对象：字节 `total` / `used`，**只统计普通 swap（非 zram）**，口径同 `memory.swap*` |
 | `stall_score` | 0–100 卡顿指数（一位小数）；`stall_level` 为对应中文档位 |
 | `mem_percent` / `cpu.usage_percent` / `cpu.load_percent` | 百分比（0–100） |
+
+> **内存与 swap 口径（2026-12-20）**：Linux 上 zram 是把压缩后的数据放在 RAM 里的块设备，其压缩数据占用的是不可回收的内核内存，已经包含在 `memory.used = MemTotal − MemAvailable` 里。因此把 `memory.used` 拆为 `zramUsed` 与 `usedWithoutZram`；zram 虽然挂在 swap 上，但不计入 `swap*` / `swap_percent`（Swap 卡与趋势只反映普通 swapfile）。`/proc/swaps` 不可读时回退 `/proc/meminfo` 的 SwapTotal/SwapFree，并减去 `/sys/block/zram*/disksize`（容量）与 `orig_data_size`（近似用量）作为普通 swap 的兜底估算。
 
 > 三个内存数（`total_mem_mb` / `total_cgroup_mb` / `free` 口径）都「对」，但**口径不同**：RSS 含共享页重复计算、cgroup 含页缓存。界面上必须并列标注，不能混用。
 
@@ -113,8 +121,11 @@
     "top_movers": [{ "pid": 1234, "name": "compile", "delta_percent": 62.0, "current_percent": 63.5 }],
     "model": "…", "cores": 8, "loadavg": [0.5, 0.4, 0.3], "load_percent": 6.3
   },
-  "memory": { "percent": 47, "used": 7239, "available": 8000, "buffCache": 2100, "free": 1000, "total": 16000,
-              "swapTotal": 0, "swapUsed": 0, "swapFree": 0, "swapPercent": 0, "zram": null },
+  "memory": { "percent": 34.4, "used": 5760000000, "usedWithoutZram": 5230000000, "zramUsed": 530000000,
+              "available": 11000000000, "buffCache": 5500000000, "free": 3000000000, "total": 17000000000,
+              "swapTotal": 4194304000, "swapUsed": 0, "swapFree": 4194304000, "swapPercent": 0,
+              "zram": { "total": 8388608000, "used": 530000000, "origSize": 1490000000, "comprSize": 474000000,
+                        "algorithm": "zstd", "swapTotal": 8191082000, "swapUsed": 1650000000 } },
   "disk": { "mount": "/", "used": 120, "total": 500, "free": 380, "percent": 24 },
   "disks": [
     { "filesystem": "/dev/vda1", "mount": "/", "device": "vda", "percent": 24,
@@ -136,6 +147,7 @@
 }
 ```
 
+- 内存 / swap 口径：`memory.swapTotal` / `swapUsed` / `swapFree` / `swapPercent` 与历史 `swap_percent` 只统计 `/proc/swaps` 里的普通 swap（非 zram，如 `/swapfile`），zram 条目不计入；`memory.used` 仍是 `total − available`（包含 zram 压缩数据实际占用的物理内存），并用 `zramUsed`（= `zram.used`，无 zram 为 0）与 `usedWithoutZram = max(0, used − zramUsed)` 做拆分。`zram.swapTotal` / `zram.swapUsed` 只是 `/proc/swaps` 里 zram 的逻辑用量，供查看，不混入 `memory.swap*`。`/proc/swaps` 不可读时按 `/proc/meminfo` 的 SwapTotal/SwapFree 减去 sysfs zram 容量 / 用量兜底。
 - CPU 口径：`cpu.usage_percent` 与 `cpu.per_core` 同源于后台采样器的同一对 `/proc/stat` 快照（总量取 `cpu ` 聚合行、每核取 `cpuN` 行），不做 EMA；采样间隔默认 1 秒（`PROBE_INTERVAL_SEC`，最小 1），窗口不足 1 秒的样本直接丢弃。HTTP 请求只读快照，不会推进采样基线，因此连续调用与静置后调用结果一致。
 - `cpu.load_percent`：`load1 ÷ 逻辑核数 × 100`（一位小数）；`loadavg` 仍为 `/proc/loadavg` 原始 1/5/15 分钟负载。
 - `cpu.usage_15s` / `cpu.usage_60s`：同一采样 tick 序列的 15 秒 / 60 秒均值（固定长度环形缓冲，容量按 `PROBE_INTERVAL_SEC` 换算），启动初期返回已积累样本的均值；`usage_percent` 仍只表示最近一个 tick。
@@ -211,8 +223,9 @@
   "load": [0.42, 0.51, 0.63],
   "cpuModel": "…",
   "cpuCores": 8,
-  "memory": { "total": 17000000000, "available": 8000000000, "used": 9000000000, "cached": 2100000000 },
-  "swap": { "total": 0, "used": 0 },
+  "memory": { "total": 17000000000, "available": 8000000000, "used": 9000000000, "cached": 2100000000,
+              "zramUsed": 500000000, "usedWithoutZram": 8500000000, "zramOrigSize": 1500000000 },
+  "swap": { "total": 4000000000, "used": 0 },
   "disks": [
     { "mount": "/", "filesystem": "/dev/vda1", "fstype": "ext4",
       "total": 500000000000, "used": 230000000000, "free": 250000000000,
@@ -243,8 +256,8 @@
   | `uptimeSeconds` | number | 运行秒数（`/proc/uptime`） |
   | `load` | number[] | 1/5/15 分钟负载（`/proc/loadavg` 前三列；读不到为 `[0,0,0]`） |
   | `cpuModel` / `cpuCores` | string / number | `/proc/cpuinfo` 型号；`runtime.NumCPU()` 逻辑核数 |
-  | `memory` | object | 字节：`total`、`available`（`MemAvailable`）、`used`（`total − available`）、`cached`（`Buffers + Cached`） |
-  | `swap` | object | 字节：`total` / `used`（`SwapTotal − SwapFree`） |
+  | `memory` | object | 字节：`total`、`available`（`MemAvailable`）、`used`（`total − available`，含 zram 物理占用）、`cached`（`Buffers + Cached`）、`zramUsed`（zram 实际占用物理内存，无 zram 为 0）、`usedWithoutZram`（`max(0, used − zramUsed)`）、`zramOrigSize`（首选 zram 压缩前数据量，无 zram 为 0） |
+  | `swap` | object | 字节：`total` / `used`，**只统计普通 swap（`/proc/swaps` 中非 zram 条目）**；zram 不计入 |
   | `disks` | array | `/proc/self/mounts` 中 device 以 `/dev/` 开头的真实块设备挂载点（**全部**挂载点，不截断），`syscall.Statfs` 读容量与 inode；跳过 `tmpfs` / `overlay` / `devtmpfs` / `squashfs` / `iso9660` / loop 设备与重复挂载点。`percent`、`inode_percent` 保留一位小数 |
   | `addresses` | array | `net.Interfaces()` 枚举**公网 IPv4**（回环 / 私网 / 链路本地 / docker·br-·veth·tun 等虚拟网卡跳过，同地址去重）：`iface`、`ip`、`prefix`、`default`（默认路由源地址）、`role`（环境变量 `ADMIN_IP_ROLES`，形如 `ip=高防,ip=普通`，未配置时省略）。默认出口排在首位，其余按地址升序 |
   | `ports` | object | `ss -tulnp`：`total` 为全部 TCP/UDP 监听项数；`items` 默认返回全部（`?ports=15` 时只给前 15 条）。每项含 `port` / `protocol` / `state` / `process` / `pid` / `address` |
@@ -338,7 +351,7 @@
 - curl：`curl -sS -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/admin/system/history"`
 - 成功 200：环形 buffer 中的采样点数组（最多约 120 点）`[{ "ts": <epoch ms>, "cpu": …, "mem_percent": …, "disk_percent": …, …, "disk_io_read": …, "disk_io_write": …, "disk_io_vda_read": …, "disk_io_vda_write": … }]`；无数据为 `[]`。
   除固定列外，还带每块整盘的速率键 `disk_io_<device>_read` / `disk_io_<device>_write`（`device` 同 `disks[].device`）；
-  老采样点缺这些键时视为缺失，前端自行回退。
+  老采样点缺这些键时视为缺失，前端自行回退。`swap_percent` 只统计普通 swap（非 zram，见 §3.1）。
 - 错误：401
 - 副作用：无；幂等：是；限流：无
 
@@ -354,7 +367,7 @@
 
 - curl：`curl -sS -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/admin/system/metrics?range=1d&step=1m"`
 - 成功 200：`{ "step": "1m", "range": "1d", "points": [{ "ts": <epoch ms>, … }], "meta": { "step": "1m", "range": "1d", "bucketCount": 0, "firstBucket": null, "lastBucket": null, "recordedSeconds": 0 } }`；无数据/单点也返回结构完整的 200（`points` 可为空/单点）。
-  每个点含固定指标列 + 每块整盘的 `disk_io_<device>_read` / `disk_io_<device>_write` 列；老数据点缺这些列时值为 `null`（前端按缺失处理，可回退合计列）。
+  每个点含固定指标列 + 每块整盘的 `disk_io_<device>_read` / `disk_io_<device>_write` 列；老数据点缺这些列时值为 `null`（前端按缺失处理，可回退合计列）。`swap_percent` 只统计普通 swap（非 zram，见 §3.1）。
 - 错误：401；查询失败不 500，降级为空 `points` + 完整 `meta`
 - 副作用：无；幂等：是；限流：无
 
@@ -370,7 +383,7 @@
   data: {"system": { … },"services": {"services": [ … ],"total_cpu": 12.3},"history": [ … ]}
   ```
 
-  帧结构固定为 `{ system, services: { services, total_cpu }, history }`；**不含进程明细**（进程树走 REST `/api/admin/services`）。
+  帧结构固定为 `{ system, services: { services, total_cpu }, history }`；**不含进程明细**（进程树走 REST `/api/admin/services`）。`system.memory.swap*` 为普通 swap，zram 拆分见 §3.1。
 - 错误：401；单次采集失败不断流，下个 tick 重试
 - 副作用：每次 tick 写历史采样；幂等：否（长连接流）；限流：无。客户端断开即停表
 

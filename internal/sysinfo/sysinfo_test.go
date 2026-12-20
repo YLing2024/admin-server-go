@@ -3,6 +3,8 @@ package sysinfo
 import (
 	"context"
 	"testing"
+
+	"admin-server-go/internal/probe"
 )
 
 func TestParseSSOutput(t *testing.T) {
@@ -189,5 +191,65 @@ func TestCommandFailureDegradesToFieldError(t *testing.T) {
 	logins := readLogins(context.Background())
 	if len(logins.Items) != 0 || logins.Error == "" {
 		t.Errorf("logins should degrade to empty + error: %+v", logins)
+	}
+}
+
+// TestMemoryAndSwapFromExcludesZram 守住 system/info 的 memory / swap 口径：
+// swap 只取普通 swap（不含 zram），zram 占用的物理内存进入 memory 拆分字段。
+func TestMemoryAndSwapFromExcludesZram(t *testing.T) {
+	const gib = float64(1024 * 1024 * 1024)
+	avail := 10.5 * gib
+	buff := 5 * gib
+	mem := probe.Meminfo{
+		Total:           16 * gib,
+		Used:            5.5 * gib,
+		Available:       &avail,
+		BuffCache:       &buff,
+		SwapTotal:       4 * gib,
+		SwapUsed:        0,
+		SwapFree:        4 * gib,
+		SwapPercent:     0,
+		ZramUsed:        0.5 * gib,
+		UsedWithoutZram: 5 * gib,
+		Zram:            &probe.ZramInfo{Used: 0.5 * gib, OrigSize: 1.5 * gib},
+	}
+	memory, swap := memoryAndSwapFrom(mem)
+	if memory.Total != int64(16*gib) || memory.Available != int64(10.5*gib) ||
+		memory.Used != int64(5.5*gib) || memory.Cached != int64(5*gib) {
+		t.Errorf("基础内存字段错误: %+v", memory)
+	}
+	if memory.ZramUsed != int64(0.5*gib) {
+		t.Errorf("ZramUsed = %d, want %d", memory.ZramUsed, int64(0.5*gib))
+	}
+	if memory.UsedWithoutZram != int64(5*gib) {
+		t.Errorf("UsedWithoutZram = %d, want %d", memory.UsedWithoutZram, int64(5*gib))
+	}
+	if memory.ZramOrigSize != int64(1.5*gib) {
+		t.Errorf("ZramOrigSize = %d, want %d", memory.ZramOrigSize, int64(1.5*gib))
+	}
+	if swap.Total != int64(4*gib) || swap.Used != 0 {
+		t.Errorf("swap 应只含普通 swap: %+v", swap)
+	}
+}
+
+// TestMemoryAndSwapFromWithoutZram 守住无 zram 机器：拆分字段归零，普通 swap 正常映射。
+func TestMemoryAndSwapFromWithoutZram(t *testing.T) {
+	const gib = float64(1024 * 1024 * 1024)
+	mem := probe.Meminfo{
+		Total:           8 * gib,
+		Used:            3 * gib,
+		UsedWithoutZram: 3 * gib,
+		SwapTotal:       2 * gib,
+		SwapUsed:        0.5 * gib,
+	}
+	memory, swap := memoryAndSwapFrom(mem)
+	if memory.ZramUsed != 0 || memory.ZramOrigSize != 0 {
+		t.Errorf("无 zram 时 zram 字段应为 0: %+v", memory)
+	}
+	if memory.UsedWithoutZram != int64(3*gib) {
+		t.Errorf("UsedWithoutZram = %d, want %d", memory.UsedWithoutZram, int64(3*gib))
+	}
+	if swap.Total != int64(2*gib) || swap.Used != int64(0.5*gib) {
+		t.Errorf("普通 swap 映射错误: %+v", swap)
 	}
 }

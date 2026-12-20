@@ -27,6 +27,19 @@ func TestInfoHandler(t *testing.T) {
 	if info.Memory.Total <= 0 || info.CPUCores != runtime.NumCPU() || len(info.Load) != 3 {
 		t.Errorf("资源字段异常: mem=%+v cores=%d load=%v", info.Memory, info.CPUCores, info.Load)
 	}
+	if info.Memory.ZramUsed < 0 || info.Memory.UsedWithoutZram < 0 || info.Swap.Total < 0 || info.Swap.Used < 0 {
+		t.Errorf("zram / swap 字段异常: mem=%+v swap=%+v", info.Memory, info.Swap)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw: %v", err)
+	}
+	memRaw, _ := raw["memory"].(map[string]any)
+	for _, key := range []string{"zramUsed", "usedWithoutZram", "zramOrigSize"} {
+		if _, ok := memRaw[key]; !ok {
+			t.Errorf("memory 响应缺少字段 %s: %v", key, memRaw)
+		}
+	}
 	if info.Disks == nil || info.Addresses == nil || info.Ports.Items == nil || info.Systemd.Failed == nil || info.Logins.Items == nil {
 		t.Errorf("数组字段不得为 null: disks=%v addresses=%v ports=%v systemd=%v logins=%v",
 			info.Disks, info.Addresses, info.Ports.Items, info.Systemd.Failed, info.Logins.Items)

@@ -39,14 +39,22 @@ type Info struct {
 }
 
 // Memory 是物理内存概况，单位字节。
+// Used = total − available，包含 zram 压缩数据实际占用的物理内存；
+// ZramUsed 是其中 zram 占用的部分，UsedWithoutZram 是剩余普通内存（下限 0）。
 type Memory struct {
 	Total     int64 `json:"total"`
 	Available int64 `json:"available"`
 	Used      int64 `json:"used"`
 	Cached    int64 `json:"cached"`
+	// ZramUsed 是 zram 实际占用的物理内存（mm_stat mem_used_total）；无 zram 为 0。
+	ZramUsed int64 `json:"zramUsed"`
+	// UsedWithoutZram 是 used 中剔除 zram 物理占用后的普通内存。
+	UsedWithoutZram int64 `json:"usedWithoutZram"`
+	// ZramOrigSize 是首选 zram 压缩前数据量；无 zram 为 0。
+	ZramOrigSize int64 `json:"zramOrigSize"`
 }
 
-// Swap 是交换分区概况，单位字节。
+// Swap 是普通 swap（非 zram，通常是 swapfile / 分区）概况，单位字节；zram 不计入。
 type Swap struct {
 	Total int64 `json:"total"`
 	Used  int64 `json:"used"`
@@ -119,13 +127,7 @@ type Temperature struct {
 // collectInfo 采集完整概况。静态字段失败时以零值兜底；外部命令失败只写进对应字段的 error。
 func collectInfo(ctx context.Context) Info {
 	mem := probe.ReadMeminfo()
-	memAvailable, memCached := int64(0), int64(0)
-	if mem.Available != nil {
-		memAvailable = int64(math.Round(*mem.Available))
-	}
-	if mem.BuffCache != nil {
-		memCached = int64(math.Round(*mem.BuffCache))
-	}
+	memory, swap := memoryAndSwapFrom(mem)
 
 	var (
 		wg      sync.WaitGroup
@@ -150,23 +152,43 @@ func collectInfo(ctx context.Context) Info {
 		Load:          readLoad(),
 		CPUModel:      readCPUModel(),
 		CPUCores:      runtime.NumCPU(),
-		Memory: Memory{
-			Total:     int64(math.Round(mem.Total)),
-			Available: memAvailable,
-			Used:      int64(math.Round(mem.Used)),
-			Cached:    memCached,
-		},
-		Swap: Swap{
+		Memory:        memory,
+		Swap:          swap,
+		Disks:         readDisks(),
+		Addresses:     readAddresses(),
+		Ports:         ports,
+		Systemd:       systemd,
+		Logins:        logins,
+		Temperatures:  readTemperatures(),
+	}
+}
+
+// memoryAndSwapFrom 把 probe.Meminfo 转为 system/info 的 memory / swap 段（四舍五入到字节）。
+// swap 只取普通 swap；zram 计入 memory 的 zramUsed / usedWithoutZram 拆分，不混入 swap。
+func memoryAndSwapFrom(mem probe.Meminfo) (Memory, Swap) {
+	memAvailable, memCached := int64(0), int64(0)
+	if mem.Available != nil {
+		memAvailable = int64(math.Round(*mem.Available))
+	}
+	if mem.BuffCache != nil {
+		memCached = int64(math.Round(*mem.BuffCache))
+	}
+	zramOrig := 0.0
+	if mem.Zram != nil {
+		zramOrig = mem.Zram.OrigSize
+	}
+	return Memory{
+			Total:           int64(math.Round(mem.Total)),
+			Available:       memAvailable,
+			Used:            int64(math.Round(mem.Used)),
+			Cached:          memCached,
+			ZramUsed:        int64(math.Round(mem.ZramUsed)),
+			UsedWithoutZram: int64(math.Round(mem.UsedWithoutZram)),
+			ZramOrigSize:    int64(math.Round(zramOrig)),
+		}, Swap{
 			Total: int64(math.Round(mem.SwapTotal)),
 			Used:  int64(math.Round(mem.SwapUsed)),
-		},
-		Disks:        readDisks(),
-		Addresses:    readAddresses(),
-		Ports:        ports,
-		Systemd:      systemd,
-		Logins:       logins,
-		Temperatures: readTemperatures(),
-	}
+		}
 }
 
 // osRelease 读取 /etc/os-release 的 PRETTY_NAME；缺失时退回 NAME + VERSION。

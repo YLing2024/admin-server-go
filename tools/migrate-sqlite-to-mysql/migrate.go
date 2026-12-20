@@ -51,6 +51,9 @@ type logicalDB struct {
 	dstDSN  string
 	tables  []tableSpec
 	migrate func(context.Context, *sql.DB) error
+	// afterCopy 在全部表拷贝并校验完成后执行（dry-run 不执行）。
+	// 指标库用它清空旧 SQLite 的分位聚合行，避免服务按均值口径回填时与旧口径混用。
+	afterCopy func(context.Context, *store.DB) error
 }
 
 // Options 控制搬运行为。
@@ -145,6 +148,12 @@ func runLogical(ctx context.Context, logical logicalDB, opts Options, logf func(
 		if opts.Verify {
 			logf("%s.%s 抽样校验 %d 行通过", logical.name, spec.table, tr.SampleChecked)
 		}
+	}
+	if !opts.DryRun && logical.afterCopy != nil {
+		if err := logical.afterCopy(ctx, dst); err != nil {
+			return report, fmt.Errorf("%s 搬运后处理失败: %w", logical.name, err)
+		}
+		logf("%s 旧口径聚合行已清空，服务启动后将按均值口径从 raw 重建", logical.name)
 	}
 	return report, nil
 }

@@ -108,18 +108,23 @@ func run(args []string, out io.Writer) error {
 // buildLogicalDBs 按 --db 选择逻辑库并校验其源路径 / 目标 DSN 必填项。
 func buildLogicalDBs(only, srcMetrics, srcNotifications string, dst dstFlags) ([]logicalDB, error) {
 	type want struct {
-		name    string
-		srcPath string
-		dstName string
-		dstDSN  string
-		tables  []tableSpec
-		migrate func(context.Context, *sql.DB) error
+		name      string
+		srcPath   string
+		dstName   string
+		dstDSN    string
+		tables    []tableSpec
+		migrate   func(context.Context, *sql.DB) error
+		afterCopy func(context.Context, *store.DB) error
 	}
 	all := []want{
 		{
 			name: "metrics", srcPath: strings.TrimSpace(srcMetrics),
 			dstName: dst.metricsName, dstDSN: dst.metricsDSN,
 			tables: metricsTables, migrate: mysqlDialect().MigrateMetrics,
+			// 旧 SQLite 的 1m/1h/1d 是分位口径；搬运后清空聚合行，让服务从 raw 按均值重建。
+			afterCopy: func(ctx context.Context, db *store.DB) error {
+				return mysql.New().ClearAggregateTables(ctx, db.SQL)
+			},
 		},
 		{
 			name: "notifications", srcPath: strings.TrimSpace(srcNotifications),
@@ -143,11 +148,12 @@ func buildLogicalDBs(only, srcMetrics, srcNotifications string, dst dstFlags) ([
 			dsn = mysql.BuildDSN(dst.host, dst.port, w.dstName, dst.user, dst.password)
 		}
 		out = append(out, logicalDB{
-			name:    w.name,
-			srcPath: w.srcPath,
-			dstDSN:  dsn,
-			tables:  w.tables,
-			migrate: w.migrate,
+			name:      w.name,
+			srcPath:   w.srcPath,
+			dstDSN:    dsn,
+			tables:    w.tables,
+			migrate:   w.migrate,
+			afterCopy: w.afterCopy,
 		})
 	}
 	if len(out) == 0 {

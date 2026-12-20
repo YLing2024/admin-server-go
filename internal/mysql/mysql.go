@@ -9,6 +9,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -78,7 +79,10 @@ func metricsDDL() []string {
 	return append(alertDDL, metricStmts()...)
 }
 
-// metricStmts 返回指标原始表与三个物化桶的建表语句。
+// aggModeKey 是 metrics_meta 里记录聚合口径的键名；值取 store.AggModeAvg。
+const aggModeKey = "agg_mode"
+
+// metricStmts 返回指标原始表、三个物化桶与聚合口径元信息表的建表语句。
 func metricStmts() []string {
 	cols := make([]string, len(store.MetricKeys))
 	for i, k := range store.MetricKeys {
@@ -95,11 +99,15 @@ func metricStmts() []string {
 			"sample_count BIGINT, updated_at BIGINT,"+
 			"PRIMARY KEY (bucket_start)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci")
 	}
+	stmts = append(stmts, "CREATE TABLE IF NOT EXISTS metrics_meta ("+
+		"meta_key VARCHAR(64) NOT NULL, meta_value VARCHAR(255) NOT NULL,"+
+		"PRIMARY KEY (meta_key)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci")
 	return stmts
 }
 
-// MigrateMetrics 建指标 raw 表与三个物化桶（幂等），并为老表补齐 MetricKeys 里新增的列。
-// 只做 ADD COLUMN，绝不重建表、绝不丢旧行；旧行新列为 NULL。
+// MigrateMetrics 建指标 raw 表、三个物化桶与 metrics_meta（幂等），为老表补齐 MetricKeys 里新增的列，
+// 并在聚合口径从旧分位升级为均值时一次性清理可查询范围内的旧聚合行（见 ensureAggModeAvg）。
+// 只做 CREATE TABLE IF NOT EXISTS / ADD COLUMN，绝不 DROP / TRUNCATE / 重建表；raw 旧行始终保留。
 func (d *Dialect) MigrateMetrics(ctx context.Context, db *sql.DB) error {
 	for _, stmt := range metricsDDL() {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -123,6 +131,49 @@ func (d *Dialect) MigrateMetrics(ctx context.Context, db *sql.DB) error {
 			if _, err := db.ExecContext(ctx, "ALTER TABLE "+quoteIdent(table)+" ADD COLUMN "+quoteIdent(col)+" DOUBLE"); err != nil {
 				return fmt.Errorf("补 %s.%s 列失败: %w", table, col, err)
 			}
+		}
+	}
+	return d.ensureAggModeAvg(ctx, db)
+}
+
+// ensureAggModeAvg 保证三个物化聚合表的趋势口径为均值（store.AggModeAvg）：
+//   - metrics_meta.agg_mode 已等于 avg 时直接返回（每次启动只多一次主键查询，幂等）；
+//   - 旧库首次升级（无标记或标记不是 avg）时，删除三个物化表中 bucket_start >= now - 30d 的旧口径行，
+//     再写入标记。保留更早的历史行与 raw 表；raw 保留 30 天覆盖全部可查询范围，服务启动后的
+//     backfill 会按均值口径重建缺失桶，因此不会出现新旧口径混用的 1h/7d/30d 曲线。
+//
+// 只 DELETE 行，不 DROP / TRUNCATE / 重建表；清理失败时不写标记，下次启动会重试。
+func (d *Dialect) ensureAggModeAvg(ctx context.Context, db *sql.DB) error {
+	var mode string
+	err := db.QueryRowContext(ctx, "SELECT meta_value FROM metrics_meta WHERE meta_key = ?", aggModeKey).Scan(&mode)
+	if err == nil && mode == store.AggModeAvg {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("读取聚合口径标记失败: %w", err)
+	}
+	// cutoff 与 raw 保留期一致：所有 range 查询（最长 30d）都只返回 bucket_start >= now-30d 的桶。
+	cutoff := time.Now().Unix() - store.RawRetentionSeconds
+	for _, agg := range store.AggTables {
+		if _, err := db.ExecContext(ctx, "DELETE FROM "+quoteIdent(agg.Table)+" WHERE bucket_start >= ?", cutoff); err != nil {
+			return fmt.Errorf("清理旧口径聚合表 %s 失败: %w", agg.Table, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx,
+		"INSERT INTO metrics_meta (meta_key, meta_value) VALUES (?, ?) "+
+			"ON DUPLICATE KEY UPDATE meta_value = VALUES(meta_value)",
+		aggModeKey, store.AggModeAvg); err != nil {
+		return fmt.Errorf("写入聚合口径标记失败: %w", err)
+	}
+	return nil
+}
+
+// ClearAggregateTables 清空三个物化聚合表的全部行（保留表结构与 raw），
+// 供旧 SQLite 分位聚合搬运完成后由服务启动时的 backfill 按均值口径重建。幂等。
+func (d *Dialect) ClearAggregateTables(ctx context.Context, db *sql.DB) error {
+	for _, agg := range store.AggTables {
+		if _, err := db.ExecContext(ctx, "DELETE FROM "+quoteIdent(agg.Table)); err != nil {
+			return fmt.Errorf("清空聚合表 %s 失败: %w", agg.Table, err)
 		}
 	}
 	return nil

@@ -168,10 +168,6 @@ func (s *Service) getCPUInfo() map[string]any {
 func (s *Service) CollectSystem() (map[string]any, error) {
 	snap := s.currentHostSnapshot()
 	mem := snap.mem
-	percent := 0.0
-	if mem.Total > 0 {
-		percent = round1((mem.Used / mem.Total) * 100)
-	}
 	// 速率只读后台快照（唯一来源）；累计字节与速率同源，避免同一响应内两个时刻混用。
 	rates := s.currentRateSnapshot()
 	extra := s.currentExtraSnapshot()
@@ -205,20 +201,8 @@ func (s *Service) CollectSystem() (map[string]any, error) {
 		}
 	}
 	payload := map[string]any{
-		"cpu": s.getCPUInfo(),
-		"memory": map[string]any{
-			"total":       mem.Total,
-			"used":        mem.Used,
-			"free":        mem.Free,
-			"percent":     percent,
-			"buffCache":   mem.BuffCache,
-			"available":   mem.Available,
-			"swapTotal":   mem.SwapTotal,
-			"swapUsed":    mem.SwapUsed,
-			"swapFree":    mem.SwapFree,
-			"swapPercent": mem.SwapPercent,
-			"zram":        getZram(),
-		},
+		"cpu":          s.getCPUInfo(),
+		"memory":       memoryPayload(mem),
 		"disk":         getDisk(),
 		"disks":        disks,
 		"network":      netInfo,
@@ -248,6 +232,35 @@ func (s *Service) CollectSystem() (map[string]any, error) {
 		payload["system"] = system
 	}
 	return payload, nil
+}
+
+// memoryPayload 把 Meminfo 组装成 /api/admin/system 的 memory 段。
+// swap* 只含普通 swap（不含 zram）；zram 压缩数据实际占用的物理内存放在 zramUsed，
+// usedWithoutZram = max(0, used − zramUsed)，zram 明细对象保留逻辑容量与 swap 用量。
+func memoryPayload(mem Meminfo) map[string]any {
+	percent := 0.0
+	if mem.Total > 0 {
+		percent = round1((mem.Used / mem.Total) * 100)
+	}
+	var zram any
+	if mem.Zram != nil {
+		zram = mem.Zram
+	}
+	return map[string]any{
+		"total":           mem.Total,
+		"used":            mem.Used,
+		"free":            mem.Free,
+		"percent":         percent,
+		"buffCache":       mem.BuffCache,
+		"available":       mem.Available,
+		"swapTotal":       mem.SwapTotal,
+		"swapUsed":        mem.SwapUsed,
+		"swapFree":        mem.SwapFree,
+		"swapPercent":     mem.SwapPercent,
+		"zramUsed":        mem.ZramUsed,
+		"usedWithoutZram": mem.UsedWithoutZram,
+		"zram":            zram,
+	}
 }
 
 /* ============ 网络 / 磁盘 I/O 速率（只读快照） ============ */

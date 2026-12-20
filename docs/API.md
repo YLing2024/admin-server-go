@@ -59,6 +59,7 @@
 | `ports[].protocol` / `ports[].state` | `tcp` / `udp`；`LISTEN`（TCP）/ `UNCONN`（UDP） |
 | `disks[].inode_*` | inode 文件数口径：`inode_total` / `inode_used`（个）、`inode_percent`（%，一位小数） |
 | `disk_percent` | 历史趋势里的根分区使用率（%，一位小数），与 `system/info` 的 `disks[]` 同口径 |
+| 趋势桶（`/api/admin/system/metrics` 的 `points[]`） | 桶内算术平均（`AVG`，按 `MetricRound` 四舍五入；NULL 不参与平均）；1m/1h/1d 读物化表，5m 对 raw 现算。与顶部 KPI 的瞬时 / 15s / 60s 均值同口径，不是 P95 / Max 分位 |
 | `memory.swapTotal` / `swapUsed` / `swapFree` | 字节：**普通 swap（非 zram，通常是 swapfile / 分区）**的容量 / 已用 / 剩余；`/proc/swaps` 中非 zram 条目合计，zram 不计入 |
 | `memory.swapPercent` / 历史 `swap_percent` | 普通 swap 使用率（%，一位小数）；无普通 swap 为 `0`（前端显示「未启用」） |
 | `memory.zramUsed` | 字节：zram 压缩数据实际占用的**物理内存**（`/sys/block/zramN/mm_stat` 的 `mem_used_total`）；无 zram 为 `0` |
@@ -86,7 +87,9 @@
 - 存储**一律 MySQL**：指标库 schema 由 `DB_METRICS_NAME`（默认 `admin_metrics`）指向；连接参数与建表
   口径见 `docs/DB.md`。本服务没有 SQLite 自建库路径、方言分支或 `DB_DRIVER` 开关。
 - 迁移只做增量（`CREATE TABLE IF NOT EXISTS` / `ADD COLUMN`），老库缺聚合表时原地补建可用；
-  绝不 DROP / TRUNCATE / 重建表，不动云库已有数据。
+  绝不 DROP / TRUNCATE / 重建表，不动云库已有数据。聚合口径从旧分位升级为均值时，启动迁移会依据
+  `metrics_meta.agg_mode` 一次性清理三个物化表可查询范围内的旧口径行（仅 `DELETE` 行、保留 raw 与更早历史），
+  随后由启动 backfill 从 raw 重建，避免新旧口径混用；详见 `docs/DB.md` §3。
 - 旧 SQLite 数据由独立工具 `tools/migrate-sqlite-to-mysql/` 一次性搬运（该工具不被服务主程序 import）。
 - `config.json`（含口令哈希）仍是本地文件，不入库；Redis 语义（会话 / 票据 / 限流 / 采样锁）不变。
 
@@ -367,7 +370,7 @@
 
 - curl：`curl -sS -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/admin/system/metrics?range=1d&step=1m"`
 - 成功 200：`{ "step": "1m", "range": "1d", "points": [{ "ts": <epoch ms>, … }], "meta": { "step": "1m", "range": "1d", "bucketCount": 0, "firstBucket": null, "lastBucket": null, "recordedSeconds": 0 } }`；无数据/单点也返回结构完整的 200（`points` 可为空/单点）。
-  每个点含固定指标列 + 每块整盘的 `disk_io_<device>_read` / `disk_io_<device>_write` 列；老数据点缺这些列时值为 `null`（前端按缺失处理，可回退合计列）。`swap_percent` 只统计普通 swap（非 zram，见 §3.1）。
+  每个点是所选粒度桶内的**算术平均值**（各列独立 `AVG`，NULL 不参与平均，整桶全 NULL 为 `null`；`1m/1h/1d` 读物化表，`5m` 对 raw 现算），与顶部 KPI 的瞬时 / 15s / 60s 均值同口径；空桶不产出点。每个点含固定指标列 + 每块整盘的 `disk_io_<device>_read` / `disk_io_<device>_write` 列；老数据点缺这些列时值为 `null`（前端按缺失处理，可回退合计列）。`swap_percent` 只统计普通 swap（非 zram，见 §3.1）。
 - 错误：401；查询失败不 500，降级为空 `points` + 完整 `meta`
 - 副作用：无；幂等：是；限流：无
 

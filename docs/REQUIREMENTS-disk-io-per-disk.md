@@ -72,7 +72,7 @@ I/O 被当成整机 I/O 展示**——根盘安静时显示 0，根盘一抖就�
   `disk_io_<dev>_read` / `disk_io_<dev>_write`（`dev` = 基础设备名，**按字典序排序保证列序稳定**）。
   设备集在服务启动时探测一次并缓存；运行中新出现的设备只计入合计，不新增列（记一条 warn 日志）。
 - **保留 `disk_io_read` / `disk_io_write` 两列不动**（合计口径，旧客户端与旧数据仍可读）。
-- raw 与三个聚合档位（`metrics_1m/1h/1d`）共用 `MetricKeys` → 新列自动进入建表、聚合与查询；
+- raw 与三个聚合档位（`metrics_1m/1h/1d`）共用 `MetricKeys` → 新列自动进入建表、按桶均值聚合与查询；
   已有表按幂等方式补列（沿用 `internal/mysql` 的 `ColumnExists` + `ALTER TABLE ... ADD COLUMN`，
   与 `notifications.type` 的既有迁移同款），旧行新列为 NULL，读取时按 0 处理，**不得报错、不得重建表**。
 - `MetricRound`：新列小数位为 0。

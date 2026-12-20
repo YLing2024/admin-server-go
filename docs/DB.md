@@ -35,15 +35,16 @@
 
 ## 2. 表
 
-指标库 4 张表（与 `mysql-schema-cloud.md` 同名同形）。通知库 3 张表（`notifications` /
+指标库 5 张表（`metrics_meta` 为服务端新增的聚合口径标记表）。通知库 3 张表（`notifications` /
 `notification_types` / `notification_attachments`）已不在服务职责内，仅由一次性搬运工具参考，见 §5。
 
 | 表 | 库 | 用途 | 键 |
 |---|---|---|---|
 | `metrics` | 指标 | 原始 5s 采样点（保留 30 天） | PK `ts` |
-| `metrics_1m` | 指标 | 分钟物化桶（`P100` = 桶内最大） | PK `bucket_start` |
-| `metrics_1h` | 指标 | 小时物化桶（`P90`，直接来自 raw） | PK `bucket_start` |
-| `metrics_1d` | 指标 | 天物化桶（`P99`，直接来自 raw） | PK `bucket_start` |
+| `metrics_1m` | 指标 | 分钟物化桶（桶内均值 `AVG`，直接来自 raw） | PK `bucket_start` |
+| `metrics_1h` | 指标 | 小时物化桶（桶内均值 `AVG`，直接来自 raw） | PK `bucket_start` |
+| `metrics_1d` | 指标 | 天物化桶（桶内均值 `AVG`，直接来自 raw） | PK `bucket_start` |
+| `metrics_meta` | 指标 | 聚合口径标记（`agg_mode=avg`），用于旧分位数据一次性重置 | PK `meta_key` |
 | `ssh_key` | 指标 | SSH 公钥白名单（管理端唯一事实源，sshd 实时查询） | PK `id`；UK `fingerprint` |
 
 指标列（raw 与三个物化桶共用）：`cpu` / `mem_percent` / `mem_used` / `mem_total` / `disk_percent` /
@@ -53,7 +54,7 @@
 `/proc/diskstats` 整盘名，按字典序稳定；分区的流量含在整盘里）。设备集在服务启动时探测一次并由
 `store.SetDiskDevices` 写进 `MetricKeys`；运行中新出现的设备只计入合计列，不新增列。
 旧库缺少 `disk_percent` 时，`MigrateMetrics` 只做 `ADD COLUMN` 增量迁移，旧行该列保持 NULL。
-物化桶另有 `sample_count` / `updated_at`。
+物化桶另有 `sample_count` / `updated_at`。趋势桶口径统一为**桶内算术平均**（各列独立 `AVG`，NULL 不参与平均、整桶全 NULL 结果为 NULL，再按 `MetricRound` 四舍五入；5m 档未物化、查询时对 raw 现算同一口径），与顶部 KPI 的瞬时 / 15s / 60s 均值同口径，不再使用分位（Max / P90 / P99 / P95）。
 
 > 指标表主键（`ts` / `bucket_start`）为 BIGINT 整数；项目级约定「雪花 ID 一律字符串」在本服务
 > 无对应字段（`/api/blog/*` 由别的后端提供）。
@@ -88,6 +89,11 @@ CREATE TABLE IF NOT EXISTS ssh_key (
 - 全部幂等：`CREATE TABLE IF NOT EXISTS`、`ADD COLUMN`，**绝不 DROP / TRUNCATE / 重建表**；
   `ssh_key` 与指标表在同一轮启动迁移里创建（先指标、后公钥，互不依赖）。
   886k 行的指标表尤其不做整表重写。
+- **聚合口径升级（2026-12-20）**：`metrics_meta.agg_mode` 记录当前物化口径（`avg`）。旧库首次以新版本启动时，
+  标记缺失或不是 `avg`，服务在迁移阶段一次性 `DELETE` 三个物化表内 `bucket_start >= now - 30d` 的旧分位行
+  （只删行，不删表结构、不动 raw，更早的历史行保留），随后写入 `agg_mode=avg`；服务启动后的 backfill
+  会从 raw 按均值口径重建缺失桶（raw 保留 30 天，覆盖最长 30d 查询范围与 7d 视图），避免新旧口径混用。
+  标记写入后再次启动只做一次主键查询，不会重复清空。清理失败不写标记，下次启动重试。
 - 补列前先探测列是否存在：查询 `information_schema.columns`（限定 `DATABASE()`）。
 - **老库原地升级**：旧指标库缺三个物化表 → `CREATE TABLE IF NOT EXISTS` 补建；旧指标表缺按盘速率列 →
   逐表逐列 `information_schema.columns` 探测后 `ALTER TABLE ... ADD COLUMN ... DOUBLE` 补列
@@ -96,13 +102,12 @@ CREATE TABLE IF NOT EXISTS ssh_key (
 
 ## 4. MySQL 行为差异（相对旧 SQLite 口径，已在方言层修正）
 
-陈旧的「双库支持」有两个 MySQL 语义坑，直接照搬 SQLite 写法会悄悄改变结果，现已在 `internal/mysql`
-与聚合 SQL 修正并加单测：
+陈旧的「双库支持」留下两个 MySQL 语义要点，现已在 `internal/mysql` 与聚合 SQL 中固定并加单测：
 
 | 坑 | 旧写法 | 后果 | 现写法 |
 |---|---|---|---|
 | 取整 | `CAST(ts / ? AS SIGNED)` | MySQL 的 `CAST ... AS SIGNED` 是**四舍五入**（179/60 → 3），与 SQLite `CAST(... AS INTEGER)` 的截断不一致，分桶边界偏移 | `CAST(TRUNCATE(ts / ?, 0) AS SIGNED)`：先截断再转整数 |
-| 取整除法 | `(pct * cnt + 99) / 100` | MySQL 的 `/` 是**真除法**（返回 DECIMAL），最近秩 `3.9900` 永不等于 `ROW_NUMBER`，分位值全为 NULL | `(pct * cnt + 99) DIV 100`：整数除法 |
+| 桶均值 | 逐列 `AVG(col)` 后按 `MetricRound` 做 `ROUND` | NULL 行不参与平均；整桶全 NULL 时 `AVG` 返回 NULL（写入 NULL，不写 0） | 直接由 MySQL `AVG` + `ROUND` 计算，与旧 SQLite 均值口径一致；分位口径已废弃 |
 
 其它显式事实：自增主键用 `Exec` + `LastInsertId()` 回填；upsert 用 `ON DUPLICATE KEY UPDATE`；
 标识符一律反引号引用（`key` 是保留字）；时间语义为整数 epoch（`parseTime=false`）。
@@ -136,6 +141,8 @@ go run ./tools/migrate-sqlite-to-mysql \
   源表内主键唯一，写不冲突。
 - 顺序：指标库 `metrics → metrics_1m → metrics_1h → metrics_1d`；通知库 `notification_types →
   notifications → notification_attachments`。
+- 旧 SQLite 的 `metrics_1m/1h/1d` 是分位口径：工具在指标库搬运并校验完成后会清空三个物化表
+  （`ClearAggregateTables`，只删行、保留 raw），服务下次启动按均值口径从 raw 重建，避免搬运后混用旧口径。
 - 源库**绝不删除、绝不清空、绝不改结构**（只读打开，不跑迁移）。每批写事务前关掉该会话的外键强制。
 
 ## 6. 唯一的 SQLite：`internal/history` 只读外部文件

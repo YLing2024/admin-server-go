@@ -124,6 +124,31 @@ func TestLoadMailFields(t *testing.T) {
 	}
 }
 
+// TestLoadPushFields 校验飞书 / NTFY 推送环境变量：缺省全空（不硬编码地址与凭据），
+// ID / 目标地址去空白、NTFY 基址去尾部斜杠，密钥 / 令牌原样保留。
+func TestLoadPushFields(t *testing.T) {
+	cfg := loadWith(t, map[string]string{})
+	if cfg.FeishuAppID != "" || cfg.FeishuAppSecret != "" || cfg.FeishuChatID != "" ||
+		cfg.NtfyBaseURL != "" || cfg.NtfyTopic != "" || cfg.NtfyToken != "" {
+		t.Fatalf("缺省推送配置应全为空: %+v", cfg)
+	}
+
+	cfg = loadWith(t, map[string]string{
+		"ADMIN_FEISHU_APP_ID":     " cli_example ",
+		"ADMIN_FEISHU_APP_SECRET": " secret-value ",
+		"ADMIN_FEISHU_CHAT_ID":    " oc_example ",
+		"ADMIN_NTFY_BASE_URL":     " https://ntfy.example.com/ ",
+		"ADMIN_NTFY_TOPIC":        " server ",
+		"ADMIN_NTFY_TOKEN":        " tk_token ",
+	})
+	if cfg.FeishuAppID != "cli_example" || cfg.FeishuAppSecret != " secret-value " || cfg.FeishuChatID != "oc_example" {
+		t.Fatalf("飞书配置解析错误: %+v", cfg)
+	}
+	if cfg.NtfyBaseURL != "https://ntfy.example.com" || cfg.NtfyTopic != "server" || cfg.NtfyToken != " tk_token " {
+		t.Fatalf("NTFY 配置解析错误: %+v", cfg)
+	}
+}
+
 // TestLoadTermUnlockWarnsOnIllegal 校验非法值除回落外还告警一次（用于运维排错）。
 // 合法值与缺省不得产生该告警。
 func TestLoadTermUnlockWarnsOnIllegal(t *testing.T) {

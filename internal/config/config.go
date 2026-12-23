@@ -106,15 +106,28 @@ type Config struct {
 	BitwardenDeviceID    string
 	BitwardenSessionFile string
 
-	// Mail* 是「工具」面板里「发邮件」所需的 SMTP 参数（口令只留在进程内存）。
-	// HOST / PORT / USERNAME / PASSWORD / FROM 任一缺失或非法即视为未配置，该工具接口返回 501，
-	// 不影响其它工具。MailSMTPPort 为 0 表示环境变量给出了非法端口（而不是回落 465）。
+	// Mail* 是「工具」面板里「推送 → 邮箱」所需的 SMTP 参数（口令只留在进程内存）。
+	// HOST / PORT / USERNAME / PASSWORD / FROM 任一缺失或非法即视为未配置，该通道接口返回 501，
+	// 不影响其它通道或工具。MailSMTPPort 为 0 表示环境变量给出了非法端口（而不是回落 465）。
 	MailSMTPHost string
 	MailSMTPPort int
 	MailUsername string
 	MailPassword string
 	MailFrom     string
 	MailFromName string
+
+	// Feishu* 是「工具」面板里「推送 → 飞书」所需的开放平台应用参数与目标会话。
+	// APP_ID / APP_SECRET / CHAT_ID 任一为空即视为未配置，仅该通道返回 501。
+	FeishuAppID     string
+	FeishuAppSecret string
+	FeishuChatID    string
+
+	// Ntfy* 是「工具」面板里「推送 → NTFY」所需的自建服务基址、主题与访问令牌。
+	// BASE_URL / TOPIC / TOKEN 任一为空或基址 / 主题非法即视为未配置，仅该通道返回 501。
+	// 默认全部为空，不在代码里硬编码任何推送地址或凭据。
+	NtfyBaseURL string
+	NtfyTopic   string
+	NtfyToken   string
 }
 
 // ConfigError 表示无法用默认值兜底的配置错误（仅新增的数据库键会返回）。
@@ -236,6 +249,15 @@ func Load(get func(string) string) (*Config, error) {
 	cfg.MailPassword = get("ADMIN_MAIL_PASSWORD")
 	cfg.MailFrom = strings.TrimSpace(get("ADMIN_MAIL_FROM"))
 	cfg.MailFromName = strings.TrimSpace(get("ADMIN_MAIL_FROM_NAME"))
+
+	// 飞书 / NTFY 推送配置：ID 与目标地址去首尾空白，密钥与令牌原样保留（与 SMTP 口令一致）。
+	// NTFY 基址去掉尾部斜杠，发送端统一拼 `/`；未配置时不设默认地址。
+	cfg.FeishuAppID = strings.TrimSpace(get("ADMIN_FEISHU_APP_ID"))
+	cfg.FeishuAppSecret = get("ADMIN_FEISHU_APP_SECRET")
+	cfg.FeishuChatID = strings.TrimSpace(get("ADMIN_FEISHU_CHAT_ID"))
+	cfg.NtfyBaseURL = strings.TrimRight(strings.TrimSpace(get("ADMIN_NTFY_BASE_URL")), "/")
+	cfg.NtfyTopic = strings.TrimSpace(get("ADMIN_NTFY_TOPIC"))
+	cfg.NtfyToken = get("ADMIN_NTFY_TOKEN")
 	return cfg, nil
 }
 

@@ -803,10 +803,10 @@
 
 ## 十一、工具面板
 
-工具清单由 `GET /api/admin/tools` 数据驱动，当前有 Bitwarden 解锁与「发邮件」两项。
+工具清单由 `GET /api/admin/tools` 数据驱动，当前有 Bitwarden 解锁与「推送」两项。
 Bitwarden 接口只负责把主密码换成会话 token 落到服务器文件，**不记录请求体、不写审计、
-不在日志里输出密码或上游响应**；发邮件接口用部署环境注入的 SMTP 配置发送纯文本邮件，
-**不记录主题/正文/收件人/口令，不写审计、不落盘任何邮件内容**。
+不在日志里输出密码或上游响应**；推送工具（`push`）内含邮箱、飞书、NTFY 三个独立通道，
+分别由部署环境注入的配置驱动，**不记录请求正文、主题、收件人、凭据或令牌，不写审计、不落盘任何推送内容**。
 
 服务端环境变量（写入 `/etc/admin-server-go.env`）：
 
@@ -822,12 +822,19 @@ Bitwarden 接口只负责把主密码换成会话 token 落到服务器文件，
 | `ADMIN_MAIL_PASSWORD` | 空（必填） | SMTP 授权码 / 口令（原样读取，不写日志） |
 | `ADMIN_MAIL_FROM` | 空（必填） | 发件人邮箱地址 |
 | `ADMIN_MAIL_FROM_NAME` | 空 | 发件人显示名；非 ASCII 用 RFC 2047 编码 |
+| `ADMIN_FEISHU_APP_ID` | 空（必填） | 飞书应用 `app_id` |
+| `ADMIN_FEISHU_APP_SECRET` | 空（必填） | 飞书应用 `app_secret`（原样读取，不写日志） |
+| `ADMIN_FEISHU_CHAT_ID` | 空（必填） | 飞书目标群 / 会话 `chat_id` |
+| `ADMIN_NTFY_BASE_URL` | 空（必填） | NTFY 服务基址（`http` / `https`，去掉尾部斜杠），如 `https://ntfy.example.com` |
+| `ADMIN_NTFY_TOPIC` | 空（必填） | 目标主题，不含 `/` 与空白 |
+| `ADMIN_NTFY_TOKEN` | 空（必填） | NTFY access token（原样读取，不写日志） |
 
-Bitwarden 前三项缺任一、或邮件 `HOST / PORT / USERNAME / PASSWORD / FROM` 缺任一 / 端口非法 /
-主机含空白或控制字符 / 发件地址不可解析，即该项「未配置」：清单里 `configured=false`，
-对应业务接口返回 `501`，不影响其它工具。
+每个通道的必填项独立判定：Bitwarden 前三项缺任一、邮箱 `HOST / PORT / USERNAME / PASSWORD / FROM`
+缺任一或主机 / 端口 / 发件地址非法、飞书三项缺任一或 ID 含空白 / 控制字符、NTFY 三项缺任一或
+基址 / 主题 / 令牌非法，只让对应通道返回 `501`，不影响其它通道与其它工具。
+推送工具在清单里的 `configured` 表示三个通道中**任一**已配置；逐通道状态由 `GET /api/admin/tools/push/status` 给出。
 
-字段口径：
+字段口径（Bitwarden 项）：
 
 | 字段 | 类型 | 语义 |
 |---|---|---|
@@ -837,12 +844,14 @@ Bitwarden 前三项缺任一、或邮件 `HOST / PORT / USERNAME / PASSWORD / FR
 | `updatedAt` | number \| null | 会话文件最后修改时间（epoch 毫秒）；文件不存在为 `null` |
 | `expiresInSeconds` | number \| null | 距过期的剩余秒数；已过期为 `0`，非 JWT 为 `null` |
 
+推送项固定 `unlocked=true`、`expiresAt=null`，`configured` 为三通道任一已配置。
+
 ### GET /api/admin/tools
 
 - 鉴权：`authRequired`
 - 请求参数：无
 - curl：`curl -sS -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/admin/tools"`
-- 成功 200：`[ { "id": "bitwarden", "name": "Bitwarden 解锁", "configured": true, "unlocked": false, "expiresAt": null }, { "id": "mail", "name": "发邮件", "configured": true, "unlocked": true, "expiresAt": null } ]`
+- 成功 200：`[ { "id": "bitwarden", "name": "Bitwarden 解锁", "configured": true, "unlocked": false, "expiresAt": null }, { "id": "push", "name": "推送", "configured": true, "unlocked": true, "expiresAt": null } ]`
 - 错误码：
 
   | 状态码 | 语义 |
@@ -903,7 +912,21 @@ Bitwarden 前三项缺任一、或邮件 `HOST / PORT / USERNAME / PASSWORD / FR
 
 - 副作用：删除会话文件（删除即失效）；幂等：是；限流：无
 
-### POST /api/admin/tools/mail/send
+### GET /api/admin/tools/push/status
+
+- 鉴权：`authRequired`
+- 请求参数：无
+- curl：`curl -sS -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/admin/tools/push/status"`
+- 成功 200：`{ "email": { "configured": true }, "feishu": { "configured": false }, "ntfy": { "configured": true } }`
+- 错误码：
+
+  | 状态码 | 语义 |
+  |---|---|
+  | 401 | 未登录 / 会话失效 |
+
+- 副作用：无；幂等：是；限流：无。**响应只含布尔值，不含任何配置值或凭据。**
+
+### POST /api/admin/tools/push/email/send
 
 - 鉴权：`authRequired`
 - 请求参数（body，JSON）：
@@ -915,7 +938,7 @@ Bitwarden 前三项缺任一、或邮件 `HOST / PORT / USERNAME / PASSWORD / FR
   | `subject` | string | 是 | — | 去首尾空白后 1–200 个字符；不得含 `\r` / `\n` |
   | `body` | string | 是 | — | 纯文本，1–20000 个字符（可含换行；按 UTF-8 base64 传输） |
 
-- curl：`curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"to":"a@example.com,b@example.com","cc":"c@example.com","subject":"主题","body":"正文"}' "$BASE_URL/api/admin/tools/mail/send"`
+- curl：`curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"to":"a@example.com,b@example.com","cc":"c@example.com","subject":"主题","body":"正文"}' "$BASE_URL/api/admin/tools/push/email/send"`
 - 成功 200：`{ "ok": true }`——SMTP 接受后返回；整体超时 15 秒
 - 错误码：
 
@@ -923,7 +946,7 @@ Bitwarden 前三项缺任一、或邮件 `HOST / PORT / USERNAME / PASSWORD / FR
   |---|---|
   | 400 | `{ "ok": false, "error": "<中文校验提示>" }`——收件人为空 / 地址非法 / 含换行、主题为空或超长、正文为空或超长、地址合计超 10 个 |
   | 401 | 未登录 / 会话失效 |
-  | 429 | `{ "ok": false, "error": "发送过于频繁，请稍后再试", "retryAfter": 42 }`——同 IP 每分钟最多 6 次 |
+  | 429 | `{ "ok": false, "error": "发送过于频繁，请稍后再试", "retryAfter": 42 }`——同 IP 每分钟最多 6 次（本通道独立计数） |
   | 501 | `{ "ok": false, "error": "未配置邮件发送" }`——五项必填缺失或主机 / 端口非法 |
   | 502 | `{ "ok": false, "error": "邮件发送失败" }`——连接 / TLS / 认证 / 投递失败（不回显上游细节） |
 
@@ -931,6 +954,65 @@ Bitwarden 前三项缺任一、或邮件 `HOST / PORT / USERNAME / PASSWORD / FR
   订阅侧业务不可回滚；幂等：**否**（重复请求会重复发信）；限流：同 IP 每分钟 6 次（进程内滑动窗口，校验失败也计入）
 - 传输口径：465 端口隐式 TLS（SMTPS），其它端口明文连接后强制 STARTTLS；带 `Date`、唯一 `Message-ID`、
   `MIME-Version: 1.0`，`From` 显示名与 `Subject` 按 RFC 2047 编码，正文 `text/plain; charset=UTF-8` + base64
+
+### POST /api/admin/tools/push/feishu/send
+
+- 鉴权：`authRequired`
+- 请求参数（body，JSON）：
+
+  | 名称 | 类型 | 必填 | 默认 | 校验 |
+  |---|---|---|---|---|
+  | `text` | string | 是 | — | 去首尾空白后 1–4000 个字符；作为文本消息发送到 `ADMIN_FEISHU_CHAT_ID` 指定会话 |
+
+- curl：`curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"text":"服务告警：磁盘占用超过 90%"}' "$BASE_URL/api/admin/tools/push/feishu/send"`
+- 成功 200：`{ "ok": true }`——取 token 与发消息合计整体超时 15 秒
+- 错误码：
+
+  | 状态码 | 语义 |
+  |---|---|
+  | 400 | `{ "ok": false, "error": "<中文校验提示>" }`——文本为空 / 仅空白 / 超过 4000 字符 |
+  | 401 | 未登录 / 会话失效 |
+  | 429 | `{ "ok": false, "error": "发送过于频繁，请稍后再试", "retryAfter": 42 }`——同 IP 每分钟最多 6 次（本通道独立计数） |
+  | 501 | `{ "ok": false, "error": "未配置飞书推送" }`——`ADMIN_FEISHU_*` 三项缺失或非法 |
+  | 502 | `{ "ok": false, "error": "飞书推送失败" }`——取 token / 发消息失败或业务 `code != 0`（不回显上游响应与凭据） |
+
+- 上游口径：先 `POST https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal` 取
+  `tenant_access_token`（进程内缓存并按 `expire` 提前 60 秒失效，互斥锁防并发重复取），再带
+  `Authorization: Bearer <token>` 调用 `POST /open-apis/im/v1/messages?receive_id_type=chat_id`，
+  `content` 由 `encoding/json` 序列化为 JSON 字符串 `{"text":"..."}`，`code != 0` 即失败
+- 副作用：向飞书会话发送消息；**不写库、不写审计、不落盘、响应与日志不含正文/`app_secret`/token**；
+  幂等：**否**（重复请求会重复发送）；限流：同 IP 每分钟 6 次（进程内滑动窗口，校验失败也计入）
+
+### POST /api/admin/tools/push/ntfy/send
+
+- 鉴权：`authRequired`
+- 请求参数（body，JSON）：
+
+  | 名称 | 类型 | 必填 | 默认 | 校验 |
+  |---|---|---|---|---|
+  | `title` | string | 是 | — | 去首尾空白后 1–200 个字符 |
+  | `message` | string | 是 | — | 1–4000 个字符；不得仅空白 |
+  | `priority` | integer | 否 | `3` | 仅允许 1–5 的整数 |
+  | `tags` | string | 否 | 空 | 逗号分隔，空项忽略，最多 10 个标签 |
+  | `markdown` | boolean | 否 | `true` | 必须是布尔值；`false` 时请求载荷省略该字段 |
+
+- curl：`curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"title":"备份完成","message":"**全量备份**已上传","priority":3,"tags":"white_check_mark","markdown":true}' "$BASE_URL/api/admin/tools/push/ntfy/send"`
+- 成功 200：`{ "ok": true }`——上游返回 2xx 后返回；整体超时 15 秒
+- 错误码：
+
+  | 状态码 | 语义 |
+  |---|---|
+  | 400 | `{ "ok": false, "error": "<中文校验提示>" }`——标题/正文为空或超长、优先级非 1–5 整数、标签非法或超过 10 个、`markdown` 非布尔值 |
+  | 401 | 未登录 / 会话失效 |
+  | 429 | `{ "ok": false, "error": "发送过于频繁，请稍后再试", "retryAfter": 42 }`——同 IP 每分钟最多 6 次（本通道独立计数） |
+  | 501 | `{ "ok": false, "error": "未配置 NTFY 推送" }`——`ADMIN_NTFY_*` 三项缺失或非法 |
+  | 502 | `{ "ok": false, "error": "NTFY 推送失败" }`——网络失败或上游非 2xx（不回显上游响应与令牌） |
+
+- 上游口径：`POST {ADMIN_NTFY_BASE_URL}/`，`Authorization: Bearer <token>` + `Content-Type: application/json`，
+  JSON 载荷 `{ "topic", "title", "message", "priority" }`，有标签时附 `tags` 数组、`markdown=true` 时附
+  `markdown`（与 NTFY JSON 发布格式一致）
+- 副作用：向配置的 NTFY 主题发布通知；**不写库、不写审计、不落盘、响应与日志不含正文/令牌**；
+  幂等：**否**（重复请求会重复推送）；限流：同 IP 每分钟 6 次（进程内滑动窗口，校验失败也计入）
 
 ## 十二、错误码表
 
@@ -944,8 +1026,8 @@ Bitwarden 前三项缺任一、或邮件 `HOST / PORT / USERNAME / PASSWORD / FR
 | 413 | 请求体超限 |
 | 429 | 触发限流（附 `retryAfter` 秒） |
 | 500 | 服务器内部错误（含请求体解析失败） |
-| 501 | 功能未配置（如 Bitwarden / 邮件环境变量缺失或非法） |
-| 502 | 上游失败（认证中心不可达 / 邮件发送失败） |
+| 501 | 功能未配置（如 Bitwarden / 推送通道环境变量缺失或非法） |
+| 502 | 上游失败（认证中心不可达 / 推送或邮件发送失败） |
 | 503 | 依赖不可用（应用数据 / 历史库） |
 
 ### GET /api/admin/logs

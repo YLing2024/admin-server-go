@@ -1,6 +1,6 @@
 // 本文件负责工具面板清单的聚合：Bitwarden 清单仍由 internal/tools/bitwarden 产出，
-// 这里在不改动该包的前提下取回其数组并追加「发邮件」项，保持原有顺序与字段形状。
-// 不变量：邮件项固定 unlocked=true、expiresAt=null，configured 只反映 SMTP 配置是否齐全。
+// 这里在不改动该包的前提下取回其数组并追加「推送」项，保持原有顺序与字段形状。
+// 不变量：推送项固定 unlocked=true、expiresAt=null，configured 只反映三通道中是否任一已配置。
 package httpapi
 
 import (
@@ -9,7 +9,7 @@ import (
 	"net/http"
 
 	"admin-server-go/internal/httpx"
-	"admin-server-go/internal/tools/mailer"
+	"admin-server-go/internal/tools/push"
 )
 
 // toolListItem 是 GET /api/admin/tools 的单项形状（与 bitwarden.Tool 的 JSON 字段对齐）。
@@ -49,7 +49,7 @@ func (c *toolsListCapture) Write(p []byte) (int, error) {
 	return c.body.Write(p)
 }
 
-// handleToolsList 处理 GET /api/admin/tools：先执行既有 Bitwarden 清单，再追加「发邮件」项。
+// handleToolsList 处理 GET /api/admin/tools：先执行既有 Bitwarden 清单，再追加「推送」项。
 // 既有清单若返回非 200 则原样透传，避免把错误响应误包装成成功数组。
 func (s *Server) handleToolsList(w http.ResponseWriter, r *http.Request) {
 	var items []json.RawMessage
@@ -71,14 +71,14 @@ func (s *Server) handleToolsList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	mailItem := toolListItem{
-		ID:         mailer.ToolID(),
-		Name:       mailer.ToolName(),
-		Configured: s.mail != nil && s.mail.Configured(),
+	pushItem := toolListItem{
+		ID:         push.ToolID(),
+		Name:       push.ToolName(),
+		Configured: s.push != nil && s.push.AnyConfigured(),
 		Unlocked:   true,
 		ExpiresAt:  nil,
 	}
-	raw, err := json.Marshal(mailItem)
+	raw, err := json.Marshal(pushItem)
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "服务器内部错误")
 		return

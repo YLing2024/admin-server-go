@@ -77,12 +77,15 @@ func (s *Server) routeTable() []apiRoute {
 		{pattern: "PATCH /api/admin/ssh-keys/:id", auth: authRequired, handler: s.sshKeys.Update},
 		{pattern: "DELETE /api/admin/ssh-keys/:id", auth: authRequired, handler: s.sshKeys.Delete},
 
-		// ⑤ tools（工具面板；Bitwarden 解锁不记录请求体、token 只落盘；邮件不记录正文/口令）
+		// ⑤ tools（工具面板；Bitwarden 解锁不记录请求体、token 只落盘；推送三通道不记录正文/凭据）
 		{pattern: "GET /api/admin/tools", auth: authRequired, handler: s.handleToolsList},
 		{pattern: "GET /api/admin/tools/bitwarden/status", auth: authRequired, handler: s.tools.Status},
 		{pattern: "POST /api/admin/tools/bitwarden/unlock", auth: authRequired, handler: s.tools.Unlock},
 		{pattern: "POST /api/admin/tools/bitwarden/lock", auth: authRequired, handler: s.tools.Lock},
-		{pattern: "POST /api/admin/tools/mail/send", auth: authRequired, handler: s.mail.Send},
+		{pattern: "GET /api/admin/tools/push/status", auth: authRequired, handler: s.push.Status},
+		{pattern: "POST /api/admin/tools/push/email/send", auth: authRequired, handler: s.push.SendEmail},
+		{pattern: "POST /api/admin/tools/push/feishu/send", auth: authRequired, handler: s.push.SendFeishu},
+		{pattern: "POST /api/admin/tools/push/ntfy/send", auth: authRequired, handler: s.push.SendNtfy},
 
 		// ⑥ term
 		{pattern: "POST /api/admin/term/unlock", auth: authRequired, handler: s.term.Unlock},

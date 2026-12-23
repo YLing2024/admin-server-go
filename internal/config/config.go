@@ -105,6 +105,16 @@ type Config struct {
 	BitwardenEmail       string
 	BitwardenDeviceID    string
 	BitwardenSessionFile string
+
+	// Mail* 是「工具」面板里「发邮件」所需的 SMTP 参数（口令只留在进程内存）。
+	// HOST / PORT / USERNAME / PASSWORD / FROM 任一缺失或非法即视为未配置，该工具接口返回 501，
+	// 不影响其它工具。MailSMTPPort 为 0 表示环境变量给出了非法端口（而不是回落 465）。
+	MailSMTPHost string
+	MailSMTPPort int
+	MailUsername string
+	MailPassword string
+	MailFrom     string
+	MailFromName string
 }
 
 // ConfigError 表示无法用默认值兜底的配置错误（仅新增的数据库键会返回）。
@@ -210,6 +220,22 @@ func Load(get func(string) string) (*Config, error) {
 	cfg.BitwardenEmail = strings.TrimSpace(get("BITWARDEN_EMAIL"))
 	cfg.BitwardenDeviceID = strings.TrimSpace(get("BITWARDEN_DEVICE_ID"))
 	cfg.BitwardenSessionFile = trimOr(get("BITWARDEN_SESSION_FILE"), filepath.Join(os.Getenv("HOME"), ".bw_session"))
+
+	// 邮件配置：端口默认 465（隐式 TLS 的 SMTPS）；显式给了非法值记 0，由使用方判为未配置。
+	cfg.MailSMTPHost = strings.TrimSpace(get("ADMIN_MAIL_SMTP_HOST"))
+	cfg.MailSMTPPort = defaultMailSMTPPort
+	if raw := strings.TrimSpace(get("ADMIN_MAIL_SMTP_PORT")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 65535 {
+			cfg.MailSMTPPort = n
+		} else {
+			cfg.MailSMTPPort = 0
+		}
+	}
+	cfg.MailUsername = strings.TrimSpace(get("ADMIN_MAIL_USERNAME"))
+	// 口令不做 Trim：授权码可能含首尾空格，改动后会导致 SMTP 认证失败。
+	cfg.MailPassword = get("ADMIN_MAIL_PASSWORD")
+	cfg.MailFrom = strings.TrimSpace(get("ADMIN_MAIL_FROM"))
+	cfg.MailFromName = strings.TrimSpace(get("ADMIN_MAIL_FROM_NAME"))
 	return cfg, nil
 }
 
@@ -277,6 +303,8 @@ const (
 	defaultDBHost = "127.0.0.1"
 	// defaultMetricsDBName 是指标库默认 schema。
 	defaultMetricsDBName = "admin_metrics"
+	// defaultMailSMTPPort 是 ADMIN_MAIL_SMTP_PORT 未设置时的默认端口（SMTPS 隐式 TLS）。
+	defaultMailSMTPPort = 465
 )
 
 // SessionTTL 是 builtin 会话有效期（秒），与旧实现一致：12 小时，校验通过后滑动续期。

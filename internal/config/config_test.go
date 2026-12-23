@@ -93,6 +93,37 @@ func TestLoadBitwardenFields(t *testing.T) {
 	}
 }
 
+// TestLoadMailFields 校验邮件工具环境变量：端口默认 465、显式端口生效、非法端口记 0（判未配置），
+// 其余字段去空白而口令原样保留；缺失字段不影响 Load 本身。
+func TestLoadMailFields(t *testing.T) {
+	cfg := loadWith(t, map[string]string{})
+	if cfg.MailSMTPPort != 465 || cfg.MailSMTPHost != "" || cfg.MailUsername != "" ||
+		cfg.MailPassword != "" || cfg.MailFrom != "" || cfg.MailFromName != "" {
+		t.Fatalf("缺省邮件配置不符合预期: %+v", cfg)
+	}
+
+	cfg = loadWith(t, map[string]string{
+		"ADMIN_MAIL_SMTP_HOST": " smtp.example.com ",
+		"ADMIN_MAIL_SMTP_PORT": "587",
+		"ADMIN_MAIL_USERNAME":  " user@example.com ",
+		"ADMIN_MAIL_PASSWORD":  " auth code ",
+		"ADMIN_MAIL_FROM":      " user@example.com ",
+		"ADMIN_MAIL_FROM_NAME": " 发信人 ",
+	})
+	if cfg.MailSMTPHost != "smtp.example.com" || cfg.MailSMTPPort != 587 ||
+		cfg.MailUsername != "user@example.com" || cfg.MailPassword != " auth code " ||
+		cfg.MailFrom != "user@example.com" || cfg.MailFromName != "发信人" {
+		t.Fatalf("显式邮件配置解析错误: %+v", cfg)
+	}
+
+	for _, raw := range []string{"0", "65536", "abc", "-1"} {
+		cfg = loadWith(t, map[string]string{"ADMIN_MAIL_SMTP_PORT": raw})
+		if cfg.MailSMTPPort != 0 {
+			t.Errorf("ADMIN_MAIL_SMTP_PORT=%q → %d，want 0", raw, cfg.MailSMTPPort)
+		}
+	}
+}
+
 // TestLoadTermUnlockWarnsOnIllegal 校验非法值除回落外还告警一次（用于运维排错）。
 // 合法值与缺省不得产生该告警。
 func TestLoadTermUnlockWarnsOnIllegal(t *testing.T) {

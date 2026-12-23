@@ -803,8 +803,10 @@
 
 ## 十一、工具面板
 
-工具清单由 `GET /api/admin/tools` 数据驱动；当前只有 Bitwarden 解锁一项。接口只负责把主密码
-换成会话 token 落到服务器文件，**不记录请求体、不写审计、不在日志里输出密码或上游响应**。
+工具清单由 `GET /api/admin/tools` 数据驱动，当前有 Bitwarden 解锁与「发邮件」两项。
+Bitwarden 接口只负责把主密码换成会话 token 落到服务器文件，**不记录请求体、不写审计、
+不在日志里输出密码或上游响应**；发邮件接口用部署环境注入的 SMTP 配置发送纯文本邮件，
+**不记录主题/正文/收件人/口令，不写审计、不落盘任何邮件内容**。
 
 服务端环境变量（写入 `/etc/admin-server-go.env`）：
 
@@ -814,8 +816,16 @@
 | `BITWARDEN_EMAIL` | 空（必填） | Bitwarden 账号邮箱 |
 | `BITWARDEN_DEVICE_ID` | 空（必填） | 安装时生成一次并固定的设备标识 |
 | `BITWARDEN_SESSION_FILE` | `$HOME/.bw_session` | token 落盘路径；写入时权限固定 0600、原子替换 |
+| `ADMIN_MAIL_SMTP_HOST` | 空（必填） | SMTP 主机名，如 `smtp.example.com` |
+| `ADMIN_MAIL_SMTP_PORT` | `465` | SMTP 端口（1–65535）；465 走隐式 TLS，其余端口强制 STARTTLS；显式非法值视为未配置 |
+| `ADMIN_MAIL_USERNAME` | 空（必填） | SMTP 登录账号（发信邮箱） |
+| `ADMIN_MAIL_PASSWORD` | 空（必填） | SMTP 授权码 / 口令（原样读取，不写日志） |
+| `ADMIN_MAIL_FROM` | 空（必填） | 发件人邮箱地址 |
+| `ADMIN_MAIL_FROM_NAME` | 空 | 发件人显示名；非 ASCII 用 RFC 2047 编码 |
 
-前三项缺任一即「未配置」：清单里 `configured=false`，除清单外的三个接口返回 `501`，不影响其它工具。
+Bitwarden 前三项缺任一、或邮件 `HOST / PORT / USERNAME / PASSWORD / FROM` 缺任一 / 端口非法 /
+主机含空白或控制字符 / 发件地址不可解析，即该项「未配置」：清单里 `configured=false`，
+对应业务接口返回 `501`，不影响其它工具。
 
 字段口径：
 
@@ -832,7 +842,7 @@
 - 鉴权：`authRequired`
 - 请求参数：无
 - curl：`curl -sS -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/admin/tools"`
-- 成功 200：`[ { "id": "bitwarden", "name": "Bitwarden 解锁", "configured": true, "unlocked": false, "expiresAt": null } ]`
+- 成功 200：`[ { "id": "bitwarden", "name": "Bitwarden 解锁", "configured": true, "unlocked": false, "expiresAt": null }, { "id": "mail", "name": "发邮件", "configured": true, "unlocked": true, "expiresAt": null } ]`
 - 错误码：
 
   | 状态码 | 语义 |
@@ -893,6 +903,35 @@
 
 - 副作用：删除会话文件（删除即失效）；幂等：是；限流：无
 
+### POST /api/admin/tools/mail/send
+
+- 鉴权：`authRequired`
+- 请求参数（body，JSON）：
+
+  | 名称 | 类型 | 必填 | 默认 | 校验 |
+  |---|---|---|---|---|
+  | `to` | string | 是 | — | 逗号 / 分号分隔的邮箱地址，空项忽略；至少 1 个、全部经 `net/mail` 解析校验；不得含 `\r` / `\n` |
+  | `cc` | string | 否 | 空 | 同 `to` 格式；`to` + `cc` 合计最多 10 个地址 |
+  | `subject` | string | 是 | — | 去首尾空白后 1–200 个字符；不得含 `\r` / `\n` |
+  | `body` | string | 是 | — | 纯文本，1–20000 个字符（可含换行；按 UTF-8 base64 传输） |
+
+- curl：`curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"to":"a@example.com,b@example.com","cc":"c@example.com","subject":"主题","body":"正文"}' "$BASE_URL/api/admin/tools/mail/send"`
+- 成功 200：`{ "ok": true }`——SMTP 接受后返回；整体超时 15 秒
+- 错误码：
+
+  | 状态码 | 语义 |
+  |---|---|
+  | 400 | `{ "ok": false, "error": "<中文校验提示>" }`——收件人为空 / 地址非法 / 含换行、主题为空或超长、正文为空或超长、地址合计超 10 个 |
+  | 401 | 未登录 / 会话失效 |
+  | 429 | `{ "ok": false, "error": "发送过于频繁，请稍后再试", "retryAfter": 42 }`——同 IP 每分钟最多 6 次 |
+  | 501 | `{ "ok": false, "error": "未配置邮件发送" }`——五项必填缺失或主机 / 端口非法 |
+  | 502 | `{ "ok": false, "error": "邮件发送失败" }`——连接 / TLS / 认证 / 投递失败（不回显上游细节） |
+
+- 副作用：通过已配置的 SMTP 服务器发出邮件；**不写库、不写审计、不落盘、响应与日志不含主题/正文/口令**；
+  订阅侧业务不可回滚；幂等：**否**（重复请求会重复发信）；限流：同 IP 每分钟 6 次（进程内滑动窗口，校验失败也计入）
+- 传输口径：465 端口隐式 TLS（SMTPS），其它端口明文连接后强制 STARTTLS；带 `Date`、唯一 `Message-ID`、
+  `MIME-Version: 1.0`，`From` 显示名与 `Subject` 按 RFC 2047 编码，正文 `text/plain; charset=UTF-8` + base64
+
 ## 十二、错误码表
 
 | 状态码 | 通用语义 |
@@ -905,8 +944,8 @@
 | 413 | 请求体超限 |
 | 429 | 触发限流（附 `retryAfter` 秒） |
 | 500 | 服务器内部错误（含请求体解析失败） |
-| 501 | 功能未配置（如 Bitwarden 环境变量缺失） |
-| 502 | 认证中心地址未配置 / 不可达 |
+| 501 | 功能未配置（如 Bitwarden / 邮件环境变量缺失或非法） |
+| 502 | 上游失败（认证中心不可达 / 邮件发送失败） |
 | 503 | 依赖不可用（应用数据 / 历史库） |
 
 ### GET /api/admin/logs

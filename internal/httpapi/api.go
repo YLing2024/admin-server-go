@@ -24,6 +24,7 @@ import (
 	"admin-server-go/internal/sites"
 	"admin-server-go/internal/state"
 	"admin-server-go/internal/term"
+	"admin-server-go/internal/tools/mailer"
 )
 
 // Handler 是路由处理函数。实现 http.Handler，便于直接交给鉴权中间件包装。
@@ -81,6 +82,9 @@ type Options struct {
 	SSHKeys SSHKeysService
 	System  SystemInfoService
 	Tools   ToolsService
+	// Mail 可注入邮件服务替身；为空时按 Cfg / Log 构造默认实现（同样由 httpapi 装配，
+	// 避免入口需要感知工具内部细节，也便于测试不发真实 SMTP）。
+	Mail    *mailer.Service
 	Logs    *logs.Service
 	Anomaly *anomaly.Service
 	Alerts  *alerts.Service
@@ -100,6 +104,7 @@ type Server struct {
 	sshKeys SSHKeysService
 	system  SystemInfoService
 	tools   ToolsService
+	mail    *mailer.Service
 	logs    *logs.Service
 	anomaly *anomaly.Service
 	alerts  *alerts.Service
@@ -117,6 +122,10 @@ type Server struct {
 
 // New 构造服务并解析路由表。
 func New(opts Options) *Server {
+	mailSvc := opts.Mail
+	if mailSvc == nil {
+		mailSvc = mailer.New(mailer.Options{Cfg: opts.Cfg, Log: opts.Log})
+	}
 	s := &Server{
 		cfg:         opts.Cfg,
 		files:       opts.Files,
@@ -127,6 +136,7 @@ func New(opts Options) *Server {
 		sshKeys:     opts.SSHKeys,
 		system:      opts.System,
 		tools:       opts.Tools,
+		mail:        mailSvc,
 		logs:        opts.Logs,
 		anomaly:     opts.Anomaly,
 		alerts:      opts.Alerts,
